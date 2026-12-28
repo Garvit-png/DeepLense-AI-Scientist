@@ -2200,3 +2200,84 @@ def test_augment_mode_sample_without_augment_leaves_images_unchanged(tmp_path: P
 def test_augment_mode_rejects_unknown_value(tmp_path: Path):
     with pytest.raises(ValueError, match="augment_mode"):
         TorchTrainBackend(output_root=str(tmp_path), augment_mode="per_image")
+
+
+def test_normalization_stats_uses_sample_std():
+    """Verify that _normalization_stats uses sample std (ddof=1), not population std."""
+    from dlens.tools._torch_backends import _normalization_stats
+    
+    # Create a test dataset with known statistics
+    rng = np.random.default_rng(42)
+    images = rng.standard_normal((100, 1, 8, 8)).astype(np.float32)
+    
+    mean, std = _normalization_stats(images)
+    
+    # Expected: sample standard deviation (ddof=1)
+    expected_mean = float(images.mean())
+    expected_std = float(images.std(ddof=1))
+    
+    assert abs(mean - expected_mean) < 1e-6, f"Mean mismatch: got {mean}, expected {expected_mean}"
+    assert abs(std - expected_std) < 1e-6, f"Std mismatch: got {std}, expected {expected_std}"
+    
+    # Verify it's NOT using population std (ddof=0)
+    population_std = float(images.std(ddof=0))
+    assert abs(std - population_std) > 1e-9, "Should use sample std, not population std"
+
+
+def test_normalization_stats_sample_std_vs_population_std():
+    """Document the intentional change from population std to sample std.
+    
+    This test verifies that we now use sample standard deviation (ddof=1),
+    which is the statistically correct choice for training data normalization
+    and matches PyTorch's standard practice.
+    """
+    from dlens.tools._torch_backends import _normalization_stats
+    
+    # Synthetic dataset similar to Model I scale (1800 samples)
+    rng = np.random.default_rng(123)
+    images = rng.standard_normal((1800, 1, 150, 150)).astype(np.float32)
+    
+    _, std = _normalization_stats(images)
+    
+    # Compute both for comparison
+    sample_std = float(images.std(ddof=1))
+    population_std = float(images.std(ddof=0))
+    
+    # Current behavior: should match sample std
+    assert abs(std - sample_std) < 1e-6, "Should use sample std (ddof=1)"
+    
+    # Verify there IS a difference (the fix matters)
+    relative_diff = abs(sample_std - population_std) / sample_std
+    assert relative_diff > 0.0001, f"Sample and population std should differ (got {relative_diff:.6f})"
+    
+    # For 1800 samples, the difference is small but statistically significant
+    # sample_std ≈ population_std * sqrt(N / (N-1)) = population_std * sqrt(1800/1799)
+    expected_ratio = (1800 / 1799) ** 0.5
+    actual_ratio = sample_std / population_std
+    assert abs(actual_ratio - expected_ratio) < 0.001, "Ratio should match theoretical value"
+
+
+def test_normalization_stats_handles_edge_cases_with_ddof1():
+    """Verify edge cases (zero std, non-finite values) work correctly with ddof=1."""
+    from dlens.tools._torch_backends import _normalization_stats
+    
+    # Case 1: All identical values (std = 0)
+    images = np.ones((10, 1, 8, 8), dtype=np.float32) * 5.0
+    mean, std = _normalization_stats(images)
+    assert mean == 5.0
+    assert std == 1.0, "Zero std should be replaced with 1.0"
+    
+    # Case 2: Very small dataset (ddof=1 still works)
+    images = np.array([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=np.float32)
+    mean, std = _normalization_stats(images)
+    expected_std = float(images.std(ddof=1))
+    assert abs(std - expected_std) < 1e-6
+    
+    # Case 3: Large dynamic range requiring float64 fallback
+    images = np.full((10, 1, 8, 8), 1e38, dtype=np.float32)
+    images[0] = -1e38
+    mean, std = _normalization_stats(images)
+    # Should fall back to float64 computation
+    assert np.isfinite(mean) and np.isfinite(std)
+    expected_std = float(images.std(dtype=np.float64, ddof=1))
+    assert abs(std - expected_std) < 1e-6 * abs(expected_std)

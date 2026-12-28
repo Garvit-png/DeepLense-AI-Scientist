@@ -316,11 +316,12 @@ def _load_images(ref: DatasetRef) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _normalization_stats(images: np.ndarray) -> tuple[float, float]:
-    # Preserve the float32 statistics used by published runs when finite.
+    # Use sample standard deviation (ddof=1) for unbiased estimation of population
+    # variance when normalizing training data, matching PyTorch's standard practice.
     with np.errstate(over="ignore", invalid="ignore"):
-        mean, std = float(images.mean()), float(images.std())
+        mean, std = float(images.mean()), float(images.std(ddof=1))
     if std == 0.0 or not (np.isfinite(mean) and np.isfinite(std)):
-        mean, std = float(images.mean(dtype=np.float64)), float(images.std(dtype=np.float64))
+        mean, std = float(images.mean(dtype=np.float64)), float(images.std(dtype=np.float64, ddof=1))
     std = std or 1.0
     return mean, std
 
